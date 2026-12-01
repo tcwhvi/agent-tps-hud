@@ -5,6 +5,19 @@ Windows 10/11。下载 `agent-tps-hud.exe` 双击运行，不需要安装 Python
 
 Win10/11 only. Download `agent-tps-hud.exe` and double-click — no Python needed. The binary is unsigned (individual projects can't get a code-signing certificate), so SmartScreen warns once. The source is in this repo.
 
+## v0.6.0 新增：Codex / Antigravity 的 TPS 与统计
+
+悬浮窗从 4 行变成 6 行（190 × 182），新增：
+
+- **C · Codex**（粉色）：读 `~/.codex/sessions/**/rollout-*.jsonl` 的 `token_usage_record`。`output_tokens` 本身已包含 `reasoning_output_tokens`，不再重复相加；单次模型请求耗时 = 本次记录时间 − 上一次工具结果（或本轮 `task_started`）时间，工具执行时间不计入。轮次是否结束看 `task_complete`；标题与父子线程取自 `~/.codex/state_*.sqlite`（`threads` / `thread_spawn_edges`），请求按 `response_id` 去重、fork 复制的历史不重复计数，子代理线程按“一个任务”合并。可选安装 `zstandard` 后，连压缩的 `rollout-*.jsonl.zst` 归档一起统计。
+- **A · Antigravity**（青色）：读 `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl`，只统计 `PLANNER_RESPONSE`（`status=DONE`），同一 `step_index` 以最后一条记录为准——流式重写和旧轨迹不会重复计数，`CHECKPOINT` 也不当作模型请求。output / input / cache token 均为真值；毫秒级耗时取 `conversations/<id>.db` 里 `gen_metadata` 的首字 + 流式时长（包含 TTFT、不含工具执行），取不到时退回步骤时间戳。标题与 agent 父子关系取自 `conversation_summaries.db`，`image-generator` 等子会话合并进主任务并在弹窗显示 `+N`。
+- **显示开关**：右上角 `⚙` 可以选择显示哪些 Agent。隐藏的行会从悬浮窗移除（窗口自动缩短）、停止轮询，并从统计弹窗的列表和汇总里排除；选择持久化在 `~/.agent-tps-hud.json`，默认六家全显示。
+- 统计弹窗、整体 TPS、IN / CACHE、7 天 / 30 天、任务合并与曲线逻辑全部沿用现有口径。
+
+口径参考了开源项目 **CC Switch** 的会话日志统计：Codex 按请求去重、Antigravity 按原生库拆分。对齐后，本机 Antigravity 的请求数 / token 与 CC Switch 完全一致（207 requests / 422,738 output tokens / 5,463.1s → 77.4 TPS）；主任务含 3 个 agent 会话，156 calls / 350,435 tok / 4,520.1s → 77.5 TPS；Codex 会话 39,274 tok / 1,175.7s / 73 calls → 33.4 TPS。
+
+新增 8 个 Codex / Antigravity 用例：Codex output 不重复加 reasoning、工具时间不计入分母、`task_complete` 闭合轮次、子线程合并、fork 历史按 `response_id` 去重；Antigravity 原生毫秒耗时、同一 step 最新记录 + CHECKPOINT 排除、agent 会话合并、运行中 120 秒新鲜度。另加 2 个显示开关持久化用例，全量 39 个测试通过。
+
 ## v0.5.1 修复：WorkBuddy 跑长工具时既不闪也不出现在任务列表
 
 WorkBuddy 在一次长工具调用里，transcript 可以 7 分钟不写一行、`sessions.last_activity_at` 也停在 8 分钟前，只有 `workspace/sessions/<id>/` 还在持续写入。旧的活动时钟只看前两者，于是这个正在干活的会话被判成空闲（不闪），又因为它一轮都还没收尾（`tokens>0 and model_ms>0` 不成立），弹窗里连任务名都不出现。

@@ -8,10 +8,13 @@ from local session stores. It never prints or persists prompt/response content.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import io
 import json
 import math
 import os
 import queue
+import re
 import shutil
 import sqlite3
 import sys
@@ -24,6 +27,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+
+try:
+    import zstandard as _zstandard
+except Exception:
+    _zstandard = None
 
 try:
     import ctypes
@@ -47,13 +55,51 @@ ZCODE_DB = HOME / ".zcode" / "cli" / "db" / "db.sqlite"
 MIMO_DB = HOME / ".local" / "share" / "mimocode" / "mimocode.db"
 WORKBUDDY_ROOT = HOME / ".workbuddy" / "projects"
 WORKBUDDY_DB = HOME / ".workbuddy" / "workbuddy.db"
+CODEX_ROOTS = [
+    HOME / ".codex" / "sessions",
+    HOME / ".codex" / "archived_sessions",
+]
+ANTIGRAVITY_ROOT = HOME / ".gemini" / "antigravity"
 QODER_FILE_CACHE: dict = {}
 WORKBUDDY_FILE_CACHE: dict = {}
+CODEX_FILE_CACHE: dict = {}
+ANTIGRAVITY_FILE_CACHE: dict = {}
+CODEX_STATE_CACHE: dict = {}
+ANTIGRAVITY_SUMMARY_CACHE: dict = {}
+ANTIGRAVITY_TIMING_CACHE: dict = {}
 SESSION_CACHE_LIMIT = 400
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def iso_ms(value) -> int:
+    """Parse the ISO-8601 timestamps used by Codex / Antigravity logs."""
+
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not isinstance(value, str):
+        return 0
+    text = value.strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Python 3.10 only accepts up to 6 fractional digits.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        return int(datetime.fromisoformat(text).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def norm_path(value) -> str:
+    text = str(value or "")
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    try:
+        return os.path.normcase(os.path.abspath(text))
+    except Exception:
+        return text.lower()
 
 
 # A turn that has not written anything for this long is a client that went away
@@ -1706,17 +1752,1421 @@ class ZCodeMonitor:
         return stats
 
 
+def _codex_state_db() -> Optional[Path]:
+    for root in CODEX_ROOTS:
+        try:
+            candidates = list(Path(root).parent.glob("state_*.sqlite"))
+        except OSError:
+            continue
+        if not candidates:
+            continue
+
+        def version(path: Path) -> int:
+            match = re.search(r"state_(\d+)\.sqlite$", path.name)
+            return int(match.group(1)) if match else 0
+
+        return max(candidates, key=version)
+    return None
+
+
+def codex_state_meta() -> dict:
+    """Titles, rollout-path mapping and spawn edges from Codex's state DB."""
+
+    empty = {"threads": {}, "path_to_id": {}, "id_to_path": {}, "parent_of": {}}
+    db = _codex_state_db()
+    if db is None or not db.exists():
+        return empty
+    try:
+        key = (str(db), db.stat().st_mtime_ns)
+    except OSError:
+        return empty
+    cached = CODEX_STATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    meta = {"threads": {}, "path_to_id": {}, "id_to_path": {}, "parent_of": {}}
+    conn = None
+    try:
+        conn = open_ro(db)
+        cols = {row[1] for row in conn.execute("pragma table_info(threads)")}
+        wanted = [
+            name
+            for name in (
+                "id",
+                "rollout_path",
+                "name",
+                "title",
+                "first_user_message",
+                "updated_at_ms",
+                "updated_at",
+                "tokens_used",
+            )
+            if name in cols
+        ]
+        if "id" in cols and "rollout_path" in cols:
+            for row in conn.execute(f"select {','.join(wanted)} from threads"):
+                item = dict(zip(wanted, row))
+                tid = item.get("id")
+                if not tid:
+                    continue
+                tid = str(tid)
+                title = (
+                    item.get("name")
+                    or item.get("title")
+                    or item.get("first_user_message")
+                    or ""
+                )
+                meta["threads"][tid] = {
+                    "title": " ".join(str(title).split())[:120],
+                    "updated": int(item.get("updated_at_ms") or 0)
+                    or int(item.get("updated_at") or 0) * 1000,
+                }
+                path = norm_path(item.get("rollout_path"))
+                if path:
+                    meta["path_to_id"].setdefault(path, tid)
+                    meta["id_to_path"].setdefault(tid, str(item.get("rollout_path")))
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "select name from sqlite_master where type='table'"
+            )
+        }
+        if "thread_spawn_edges" in tables:
+            for parent, child in conn.execute(
+                "select parent_thread_id, child_thread_id from thread_spawn_edges"
+            ):
+                if parent and child:
+                    meta["parent_of"][str(child)] = str(parent)
+        if "attached_thread_parent_id" in cols:
+            for tid, parent in conn.execute(
+                "select id, attached_thread_parent_id from threads"
+            ):
+                if tid and parent:
+                    meta["parent_of"].setdefault(str(tid), str(parent))
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if len(CODEX_STATE_CACHE) > 8:
+        CODEX_STATE_CACHE.clear()
+    CODEX_STATE_CACHE[key] = meta
+    return meta
+
+
+class CodexMonitor:
+    def __init__(self) -> None:
+        self.cache_path: Optional[Path] = None
+        self.cache_mtime: Optional[int] = None
+        self.turn_points = []
+        self.history_values = []
+        self.latest_tps: Optional[float] = None
+        self.note = ""
+        self.generating = False
+        self.open_turn = False
+        self.latest_event_ms = 0
+        self.session_tokens = 0.0
+        self.session_input = 0.0
+        self.session_cache = 0.0
+        self.session_ms = 0
+        self.session_calls = 0
+        self.session_turns = 0
+        self.session_start = 0
+        self.session_end = 0
+        self.session_title = ""
+        self.session_id = ""
+        self.partial_tokens = 0.0
+        self.partial_input = 0.0
+        self.partial_cache = 0.0
+        self.partial_ms = 0
+        self.partial_calls = 0
+        self.requests = []
+        self.turn_meta = {}
+        self.forked_from = ""
+
+    @staticmethod
+    def _prefer_plain(files) -> list:
+        plain = {
+            norm_path(path)
+            for path in files
+            if not str(path).lower().endswith(".zst")
+        }
+        result, seen = [], set()
+        for path in files:
+            key = norm_path(path)
+            if str(path).lower().endswith(".zst") and key[:-4] in plain:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(path)
+        return result
+
+    @staticmethod
+    def _iter_lines(path: Path):
+        if str(path).lower().endswith(".zst"):
+            if _zstandard is None:
+                return
+            with path.open("rb") as raw:
+                reader = _zstandard.ZstdDecompressor().stream_reader(raw)
+                try:
+                    for line in io.TextIOWrapper(
+                        reader, encoding="utf-8", errors="ignore"
+                    ):
+                        yield line
+                finally:
+                    reader.close()
+            return
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            yield from fh
+
+    @staticmethod
+    def _latest_file() -> Optional[Path]:
+        files = []
+        for root in CODEX_ROOTS:
+            if not root.exists():
+                continue
+            files.extend(root.rglob("rollout-*.jsonl"))
+            if _zstandard is not None:
+                files.extend(root.rglob("rollout-*.jsonl.zst"))
+        if not files:
+            return None
+        files = CodexMonitor._prefer_plain(files)
+        return max(files, key=lambda p: p.stat().st_mtime)
+
+    @staticmethod
+    def _task_files(path: Path) -> list:
+        """A task is a Codex thread plus every subagent thread it spawned."""
+
+        meta = codex_state_meta()
+        start = meta["path_to_id"].get(norm_path(path))
+        if not start:
+            return [path]
+        root = start
+        seen = set()
+        while root in meta["parent_of"] and root not in seen:
+            seen.add(root)
+            root = meta["parent_of"][root]
+        children = {}
+        for child, parent in meta["parent_of"].items():
+            children.setdefault(parent, []).append(child)
+        family, stack = [], [root]
+        seen_ids = set()
+        while stack:
+            tid = stack.pop()
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            family.append(tid)
+            stack.extend(children.get(tid, []))
+        files, seen_paths = [], set()
+        for tid in family:
+            candidate = meta["id_to_path"].get(tid)
+            if not candidate:
+                continue
+            candidate_path = Path(candidate)
+            if not candidate_path.exists():
+                continue
+            key = norm_path(candidate_path)
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            files.append(candidate_path)
+        files = CodexMonitor._prefer_plain(files)
+        if _zstandard is None:
+            files = [
+                item
+                for item in files
+                if not str(item).lower().endswith(".zst")
+            ]
+        if not files:
+            return [path]
+        return files
+
+    @staticmethod
+    def _family_mtime_ms(paths) -> int:
+        times = []
+        for path in paths:
+            try:
+                times.append(int(path.stat().st_mtime * 1000))
+            except OSError:
+                continue
+        return max(times) if times else 0
+
+    @staticmethod
+    def _usage(value) -> tuple:
+        usage = value if isinstance(value, dict) else {}
+        output = float(usage.get("output_tokens") or 0)
+        total_input = float(usage.get("input_tokens") or 0)
+        cached = float(usage.get("cached_input_tokens") or 0)
+        # Codex's output_tokens already includes reasoning tokens.
+        return output, max(0.0, total_input - cached), cached
+
+    def _reset(self) -> None:
+        self.turn_points = []
+        self.history_values = []
+        self.latest_tps = None
+        self.note = ""
+        self.open_turn = False
+        self.latest_event_ms = 0
+        self.session_tokens = 0.0
+        self.session_input = 0.0
+        self.session_cache = 0.0
+        self.session_ms = 0
+        self.session_calls = 0
+        self.session_turns = 0
+        self.session_start = 0
+        self.session_end = 0
+        self.session_title = ""
+        self.session_id = ""
+        self.partial_tokens = 0.0
+        self.partial_input = 0.0
+        self.partial_cache = 0.0
+        self.partial_ms = 0
+        self.partial_calls = 0
+        self.requests = []
+        self.turn_meta = {}
+        self.forked_from = ""
+
+    def _parse(self, path: Path) -> None:
+        self._reset()
+        anchor = None
+        current_turn = None
+        token_records = 0
+        fallback = []
+        last_event = 0
+
+        def ensure(turn_id, stamp):
+            tid = str(turn_id or current_turn or "")
+            if not tid:
+                return ""
+            meta = self.turn_meta.get(tid)
+            if meta is None:
+                meta = {"start": stamp or 0, "last": stamp or 0, "done": False}
+                self.turn_meta[tid] = meta
+            if stamp:
+                meta["start"] = meta["start"] or stamp
+                meta["last"] = max(meta["last"], stamp)
+            return tid
+
+        def add_usage(turn_id, usage, stamp, response_id=None):
+            nonlocal anchor
+            duration = max(0, stamp - anchor) if anchor and stamp else 0
+            tokens, total_input, cached = self._usage(usage)
+            key = str(response_id or "")
+            if not key:
+                key = f"{turn_id}:{stamp or 0}:{tokens}:{total_input}:{cached}"
+            self.requests.append(
+                {
+                    "turn": turn_id,
+                    "key": key,
+                    "ts": stamp or 0,
+                    "tokens": tokens,
+                    "input": total_input,
+                    "cache": cached,
+                    "ms": duration,
+                }
+            )
+            meta = self.turn_meta.get(turn_id)
+            if meta and stamp:
+                meta["last"] = max(meta["last"], stamp)
+            anchor = stamp or anchor
+
+        try:
+            with contextlib.closing(self._iter_lines(path)) as fh:
+                for line in fh:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    typ = obj.get("type")
+                    payload = obj.get("payload") or {}
+                    stamp = iso_ms(obj.get("timestamp"))
+                    if stamp:
+                        self.session_start = self.session_start or stamp
+                        last_event = max(last_event, stamp)
+
+                    if typ == "session_meta":
+                        self.session_id = str(
+                            payload.get("id") or payload.get("session_id") or ""
+                        )
+                        spawn = payload.get("thread_spawn") or {}
+                        self.forked_from = str(
+                            payload.get("forked_from_id")
+                            or (
+                                spawn.get("parent_thread_id")
+                                if isinstance(spawn, dict)
+                                else ""
+                            )
+                            or ""
+                        )
+                        if anchor is None:
+                            anchor = stamp or None
+                        continue
+                    if typ == "turn_context":
+                        current_turn = str(payload.get("turn_id") or current_turn or "")
+                        if payload.get("turn_id"):
+                            ensure(current_turn, stamp)
+                        if anchor is None:
+                            anchor = stamp or None
+                        continue
+                    if typ == "event_msg":
+                        event = payload.get("type")
+                        if event == "task_started":
+                            turn_id = (
+                                (payload.get("turn_attribution") or {}).get("turn_id")
+                                or payload.get("turn_id")
+                            )
+                            if (
+                                current_turn
+                                and current_turn in self.turn_meta
+                                and str(turn_id or "") != current_turn
+                            ):
+                                self.turn_meta[current_turn]["done"] = True
+                            if turn_id:
+                                current_turn = str(turn_id)
+                                ensure(current_turn, stamp)
+                            anchor = stamp or anchor
+                        elif event in ("task_complete", "turn_aborted"):
+                            turn_id = (
+                                payload.get("turn_id")
+                                or payload.get("root_turn_id")
+                                or current_turn
+                            )
+                            tid = ensure(turn_id, stamp)
+                            if tid:
+                                self.turn_meta[tid]["done"] = True
+                        elif event == "token_count":
+                            info = payload.get("info") or {}
+                            usage = info.get("last_token_usage") or {}
+                            if stamp and usage:
+                                fallback.append((current_turn, stamp, usage))
+                        continue
+                    if typ == "response_item":
+                        item_type = payload.get("type")
+                        if isinstance(item_type, str) and (
+                            item_type.endswith("_output") or item_type.endswith("_end")
+                        ):
+                            # Tool result: the next model request starts here.
+                            anchor = stamp or anchor
+                        continue
+                    if typ != "token_usage_record":
+                        continue
+
+                    token_records += 1
+                    tid = ensure(payload.get("turn_id"), stamp)
+                    if not tid:
+                        continue
+                    add_usage(
+                        tid, payload.get("usage"), stamp, payload.get("response_id")
+                    )
+                    anchor = stamp or anchor
+        except Exception:
+            pass
+
+        if not token_records:
+            for turn_id, stamp, usage in fallback:
+                tid = ensure(turn_id, stamp)
+                if not tid:
+                    continue
+                add_usage(tid, usage, stamp)
+
+        meta = codex_state_meta()
+        if not self.session_id:
+            self.session_id = path.stem
+        info = meta["threads"].get(self.session_id) or {}
+        self.session_title = info.get("title") or ""
+
+        self.session_start = self.session_start or 0
+        self.session_end = last_event or int(path.stat().st_mtime * 1000)
+        self.latest_event_ms = last_event or self.session_end
+        self._aggregate()
+
+    def _aggregate(self) -> None:
+        self.turn_points = []
+        self.history_values = []
+        self.latest_tps = None
+        self.note = ""
+        self.session_tokens = 0.0
+        self.session_input = 0.0
+        self.session_cache = 0.0
+        self.session_ms = 0
+        self.session_calls = 0
+        self.session_turns = 0
+        self.partial_tokens = 0.0
+        self.partial_input = 0.0
+        self.partial_cache = 0.0
+        self.partial_ms = 0
+        self.partial_calls = 0
+
+        seen = set()
+        turns = {}
+        for request in self.requests:
+            key = request["key"]
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = turns.get(request["turn"])
+            if entry is None:
+                entry = {
+                    "tokens": 0.0,
+                    "input": 0.0,
+                    "cache": 0.0,
+                    "ms": 0,
+                    "calls": 0,
+                    "last": 0,
+                }
+                turns[request["turn"]] = entry
+            entry["tokens"] += request["tokens"]
+            entry["input"] += request["input"]
+            entry["cache"] += request["cache"]
+            entry["ms"] += request["ms"]
+            entry["calls"] += 1
+            entry["last"] = max(entry["last"], request["ts"])
+
+        points = []
+        for turn_id, meta in self.turn_meta.items():
+            entry = turns.get(turn_id)
+            if not entry or entry["tokens"] <= 0 or entry["ms"] <= 0:
+                continue
+            tps = entry["tokens"] / (entry["ms"] / 1000.0)
+            if not (0 < tps < 2000):
+                continue
+            if meta["done"]:
+                points.append((max(entry["last"], meta["last"]), tps))
+                self.session_tokens += entry["tokens"]
+                self.session_ms += entry["ms"]
+                self.session_calls += entry["calls"]
+                self.session_input += entry["input"]
+                self.session_cache += entry["cache"]
+            else:
+                self.partial_tokens += entry["tokens"]
+                self.partial_ms += entry["ms"]
+                self.partial_calls += entry["calls"]
+                self.partial_input += entry["input"]
+                self.partial_cache += entry["cache"]
+
+        self.turn_points = sorted(points)
+        self.history_values = [tps for _stamp, tps in self.turn_points][-24:]
+        self.session_turns = len(self.turn_points)
+        if self.session_ms > 0:
+            self.latest_tps = self.session_tokens / (self.session_ms / 1000.0)
+            self.note = (
+                f"{int(self.session_tokens)} tok / {self.session_ms / 1000:.1f}s · "
+                f"{self.session_turns} turns / {self.session_calls} calls"
+            )
+        if self.turn_meta:
+            last_turn = max(
+                self.turn_meta, key=lambda tid: self.turn_meta[tid]["last"]
+            )
+            self.open_turn = not self.turn_meta[last_turn]["done"]
+        else:
+            self.open_turn = False
+
+    def _fold_family(self, paths) -> None:
+        if len(paths) <= 1:
+            return
+        requests = list(self.requests)
+        turn_meta = {tid: dict(meta) for tid, meta in self.turn_meta.items()}
+        start = self.session_start
+        end = self.session_end
+        latest = self.latest_event_ms
+        open_turn = self.open_turn
+        for child in paths[1:]:
+            extra = CodexMonitor()
+            try:
+                extra._parse(child)
+            except Exception:
+                continue
+            requests.extend(extra.requests)
+            for tid, meta in extra.turn_meta.items():
+                target = turn_meta.get(tid)
+                if target is None:
+                    turn_meta[tid] = dict(meta)
+                else:
+                    target["done"] = target["done"] or meta["done"]
+                    target["start"] = min(
+                        [value for value in (target["start"], meta["start"]) if value]
+                        or [0]
+                    )
+                    target["last"] = max(target["last"], meta["last"])
+            if extra.session_start:
+                start = min(start or extra.session_start, extra.session_start)
+            end = max(end, extra.session_end)
+            latest = max(latest, extra.latest_event_ms)
+            open_turn = open_turn or extra.open_turn
+        self.requests = requests
+        self.turn_meta = turn_meta
+        self.session_start = start
+        self.session_end = end
+        self.latest_event_ms = latest
+        self._aggregate()
+        self.open_turn = self.open_turn or open_turn
+
+    def poll(self) -> Reading:
+        latest = self._latest_file()
+        if not latest:
+            return Reading("Codex", None, "每轮", note="未找到 Codex 会话")
+        paths = self._task_files(latest)
+        path = paths[0] if paths else latest
+        family_mtime = self._family_mtime_ms(paths)
+        if self.cache_path != path or self.cache_mtime != family_mtime:
+            self.cache_path = path
+            self.cache_mtime = family_mtime
+            try:
+                self._parse(path)
+                self._fold_family(paths)
+            except Exception:
+                return Reading("Codex", None, "每轮", note="读取失败")
+
+        generating = bool(
+            self.open_turn
+            and family_mtime
+            and (now_ms() - family_mtime) < GENERATING_STALE_MS
+        )
+        self.generating = generating
+        if self.latest_tps is not None:
+            note = f"上一轮 · {self.note}" if generating else self.note
+            return Reading(
+                "Codex",
+                self.latest_tps,
+                "每轮",
+                "",
+                generating,
+                note,
+                generating,
+                sample_key=str(self.turn_points[-1][0] if self.turn_points else ""),
+                session_key=str(path),
+                history=tuple(self.history_values),
+            )
+        return Reading(
+            "Codex",
+            None,
+            "每轮",
+            "",
+            generating,
+            "暂无完成的轮次",
+            generating,
+            session_key=str(path),
+        )
+
+    @staticmethod
+    def _cached_parse(path: Path, title: str) -> dict:
+        key = (file_cache_key(path), title)
+        cached = CODEX_FILE_CACHE.get(key) if key[0] else None
+        if cached is not None:
+            return cached
+        monitor = CodexMonitor()
+        monitor._parse(path)
+        value = {
+            "requests": monitor.requests,
+            "session_id": monitor.session_id,
+            "title": monitor.session_title,
+            "start": monitor.session_start,
+            "end": monitor.session_end,
+            "forked_from": monitor.forked_from,
+        }
+        if key[0]:
+            remember_file(CODEX_FILE_CACHE, key, value)
+        return value
+
+    def session_stats(self, since_ms: int) -> list[SessionStat]:
+        paths = []
+        for root in CODEX_ROOTS:
+            if not root.exists():
+                continue
+            paths.extend(root.rglob("rollout-*.jsonl"))
+            if _zstandard is not None:
+                paths.extend(root.rglob("rollout-*.jsonl.zst"))
+        files = []
+        for path in CodexMonitor._prefer_plain(paths):
+            try:
+                files.append((int(path.stat().st_mtime * 1000), path))
+            except OSError:
+                continue
+        files.sort(key=lambda item: item[0])
+        meta = codex_state_meta()
+        stats = []
+        seen = set()
+        parent_of = dict(meta["parent_of"])
+        for mtime, path in files[:200]:
+            thread_id = meta["path_to_id"].get(norm_path(path)) or ""
+            thread = meta["threads"].get(thread_id) or {}
+            try:
+                data = self._cached_parse(path, thread.get("title") or "")
+            except Exception:
+                continue
+            sid = thread_id or data["session_id"] or path.stem
+            if data["forked_from"] and data["forked_from"] != sid:
+                parent_of.setdefault(sid, data["forked_from"])
+            fresh = []
+            for request in data["requests"]:
+                if request["key"] in seen:
+                    continue
+                seen.add(request["key"])
+                fresh.append(request)
+            if mtime < since_ms or not fresh:
+                continue
+            tokens = sum(item["tokens"] for item in fresh)
+            model_ms = sum(item["ms"] for item in fresh)
+            if tokens <= 0 or model_ms <= 0:
+                continue
+            stats.append(
+                SessionStat(
+                    "Codex",
+                    sid,
+                    data["title"] or "Codex 会话",
+                    data["start"],
+                    data["end"],
+                    tokens,
+                    model_ms,
+                    len(fresh),
+                    input_tokens=sum(item["input"] for item in fresh),
+                    cache_tokens=sum(item["cache"] for item in fresh),
+                )
+            )
+        titles = {tid: item["title"] for tid, item in meta["threads"].items()}
+        return fold_task_rows(stats, parent_of, titles)
+
+
+def antigravity_summaries() -> dict:
+    """Conversation titles and parent links from Antigravity's summary DB."""
+
+    db = ANTIGRAVITY_ROOT / "conversation_summaries.db"
+    if not db.exists():
+        return {}
+    try:
+        key = (str(db), db.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    cached = ANTIGRAVITY_SUMMARY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    rows = {}
+    conn = None
+    try:
+        conn = open_ro(db)
+        cols = {
+            row[1]
+            for row in conn.execute("pragma table_info(conversation_summaries)")
+        }
+        wanted = [
+            name
+            for name in (
+                "conversation_id",
+                "title",
+                "parent_conversation_id",
+                "status",
+                "not_fully_idle",
+                "agent_name",
+                "last_modified_time",
+            )
+            if name in cols
+        ]
+        for row in conn.execute(
+            f"select {','.join(wanted)} from conversation_summaries"
+        ):
+            item = dict(zip(wanted, row))
+            cid = item.get("conversation_id")
+            if not cid:
+                continue
+            rows[str(cid)] = {
+                "title": str(item.get("title") or "").strip(),
+                "parent": str(item.get("parent_conversation_id") or "").strip(),
+                "status": str(item.get("status") or ""),
+                "not_idle": bool(item.get("not_fully_idle")),
+                "agent": str(item.get("agent_name") or "").strip(),
+                "updated": iso_ms(item.get("last_modified_time")),
+            }
+    except Exception:
+        rows = {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if len(ANTIGRAVITY_SUMMARY_CACHE) > 8:
+        ANTIGRAVITY_SUMMARY_CACHE.clear()
+    ANTIGRAVITY_SUMMARY_CACHE[key] = rows
+    return rows
+
+
+def _pb_varint(data, index):
+    shift = 0
+    value = 0
+    while index < len(data):
+        byte = data[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, index
+        shift += 7
+    raise ValueError
+
+
+def _pb_fields(data):
+    """Minimal protobuf wire decoder: (field number, int or bytes) pairs."""
+
+    index = 0
+    while index < len(data):
+        try:
+            key, index = _pb_varint(data, index)
+        except Exception:
+            return
+        number, wire = key >> 3, key & 7
+        try:
+            if wire == 0:
+                value, index = _pb_varint(data, index)
+            elif wire == 2:
+                length, index = _pb_varint(data, index)
+                value = data[index : index + length]
+                index += length
+            elif wire == 5:
+                value = data[index : index + 4]
+                index += 4
+            elif wire == 1:
+                value = data[index : index + 8]
+                index += 8
+            else:
+                return
+        except Exception:
+            return
+        yield number, value
+
+
+def _pb_subfield1(blob):
+    if not isinstance(blob, (bytes, bytearray)):
+        return 0
+    for number, value in _pb_fields(blob):
+        if number == 1 and isinstance(value, int):
+            return value
+    return 0
+
+
+def _pb_get(blob, number):
+    if not isinstance(blob, (bytes, bytearray)):
+        return None
+    for field, value in _pb_fields(blob):
+        if field == number:
+            return value
+    return None
+
+
+def _pb_duration_ms(blob) -> int:
+    """google.protobuf.Duration -> milliseconds."""
+
+    if not isinstance(blob, (bytes, bytearray)):
+        return 0
+    seconds = 0
+    nanos = 0
+    for number, value in _pb_fields(blob):
+        if not isinstance(value, int):
+            continue
+        if number == 1:
+            seconds = value
+        elif number == 2:
+            nanos = value
+    return int(seconds) * 1000 + int(nanos) // 1_000_000
+
+
+def antigravity_step_timing(conversation_id: str) -> dict:
+    """Per-step timing from Antigravity's native conversation DB.
+
+    ``gen_metadata`` stores the exact first-token and streaming durations for
+    each generation (field 11 / 12); ``steps.metadata`` links a step to its
+    generation (field 20 -> field 3). The step row also has second-precision
+    start/end timestamps, used only as a fallback.
+    """
+
+    db = ANTIGRAVITY_ROOT / "conversations" / f"{conversation_id}.db"
+    if not db.exists():
+        return {}
+    try:
+        key = (str(db), db.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    cached = ANTIGRAVITY_TIMING_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    timing = {}
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f"file:{db.as_posix()}?mode=ro", uri=True, timeout=0.2
+        )
+        conn.execute("PRAGMA query_only=ON")
+        spans = {}
+        refs = {}
+        for idx, step_type, metadata in conn.execute(
+            "select idx, step_type, metadata from steps"
+        ):
+            if step_type != 15:
+                continue
+            start = end = 0
+            generation = None
+            for number, value in _pb_fields(metadata or b""):
+                if number == 1:
+                    start = _pb_subfield1(value)
+                elif number == 8:
+                    end = _pb_subfield1(value)
+                elif number == 20:
+                    reference = _pb_get(value, 3)
+                    generation = reference if isinstance(reference, int) else 0
+            spans[idx] = (start * 1000, end * 1000)
+            if generation is not None:
+                refs[idx] = generation
+
+        generations = {}
+        if refs:
+            wanted = set(refs.values())
+            for idx, data in conn.execute("select idx, data from gen_metadata"):
+                if idx not in wanted:
+                    continue
+                response = _pb_get(data or b"", 1)
+                first_token = _pb_duration_ms(_pb_get(response, 11))
+                streaming = _pb_duration_ms(_pb_get(response, 12))
+                latency = first_token + streaming
+                if latency > 0:
+                    generations[idx] = latency
+
+        for idx, (start, end) in spans.items():
+            latency = generations.get(refs.get(idx))
+            if latency:
+                timing[idx] = (start, end, int(latency))
+            elif start and end and end > start:
+                timing[idx] = (start, end, end - start)
+    except Exception:
+        timing = {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if len(ANTIGRAVITY_TIMING_CACHE) > 8:
+        ANTIGRAVITY_TIMING_CACHE.clear()
+    ANTIGRAVITY_TIMING_CACHE[key] = timing
+    return timing
+
+
+class AntigravityMonitor:
+    def __init__(self) -> None:
+        self.cache_path: Optional[Path] = None
+        self.cache_mtime: Optional[int] = None
+        self.turn_points = []
+        self.history_values = []
+        self.latest_tps: Optional[float] = None
+        self.note = ""
+        self.generating = False
+        self.open_turn = False
+        self.live_status = False
+        self.latest_event_ms = 0
+        self.session_tokens = 0.0
+        self.session_input = 0.0
+        self.session_cache = 0.0
+        self.session_ms = 0
+        self.session_calls = 0
+        self.session_turns = 0
+        self.session_start = 0
+        self.session_end = 0
+        self.session_title = ""
+        self.session_id = ""
+        self.partial_tokens = 0.0
+        self.partial_input = 0.0
+        self.partial_cache = 0.0
+        self.partial_ms = 0
+        self.partial_calls = 0
+
+    @staticmethod
+    def _transcript(conversation_id: str) -> Optional[Path]:
+        folder = (
+            ANTIGRAVITY_ROOT
+            / "brain"
+            / conversation_id
+            / ".system_generated"
+            / "logs"
+        )
+        full = folder / "transcript_full.jsonl"
+        if full.exists():
+            return full
+        short = folder / "transcript.jsonl"
+        if short.exists():
+            return short
+        return None
+
+    @staticmethod
+    def _conversation_of(path: Path) -> str:
+        parts = path.parts
+        if len(parts) >= 4 and parts[-3] == ".system_generated":
+            return parts[-4]
+        return path.parent.name
+
+    @classmethod
+    def _conversations(cls) -> list:
+        brain = ANTIGRAVITY_ROOT / "brain"
+        if not brain.exists():
+            return []
+        found = []
+        try:
+            for entry in brain.iterdir():
+                if not entry.is_dir():
+                    continue
+                path = cls._transcript(entry.name)
+                if path is not None:
+                    found.append((entry.name, path))
+        except OSError:
+            return []
+        return found
+
+    @classmethod
+    def _latest_conversation(cls):
+        found = cls._conversations()
+        if not found:
+            return None, None
+        return max(found, key=lambda item: item[1].stat().st_mtime)
+
+    @staticmethod
+    def _family(conversation_id: str) -> list:
+        """A task is a top-level Antigravity conversation plus its agents."""
+
+        summaries = antigravity_summaries()
+        root = conversation_id
+        seen = set()
+        while True:
+            parent = (summaries.get(root) or {}).get("parent") or ""
+            if not parent or parent in seen:
+                break
+            seen.add(root)
+            root = parent
+        children = {}
+        for cid, info in summaries.items():
+            parent = info.get("parent") or ""
+            if parent:
+                children.setdefault(parent, []).append(cid)
+        family, stack = [], [root]
+        seen_ids = set()
+        while stack:
+            cid = stack.pop()
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            family.append(cid)
+            stack.extend(children.get(cid, []))
+        if conversation_id not in family:
+            family.insert(0, conversation_id)
+        return family
+
+    @staticmethod
+    def _family_mtime_ms(paths) -> int:
+        times = []
+        for path in paths:
+            try:
+                times.append(int(path.stat().st_mtime * 1000))
+            except OSError:
+                continue
+        return max(times) if times else 0
+
+    def _parse(self, path: Path) -> None:
+        self.turn_points = []
+        self.history_values = []
+        self.latest_tps = None
+        self.note = ""
+        self.open_turn = False
+        self.live_status = False
+        self.latest_event_ms = 0
+        self.session_tokens = 0.0
+        self.session_input = 0.0
+        self.session_cache = 0.0
+        self.session_ms = 0
+        self.session_calls = 0
+        self.session_turns = 0
+        self.session_start = 0
+        self.session_end = 0
+        self.session_title = ""
+        self.session_id = self._conversation_of(path)
+        self.partial_tokens = 0.0
+        self.partial_input = 0.0
+        self.partial_cache = 0.0
+        self.partial_ms = 0
+        self.partial_calls = 0
+
+        records = {}
+        last_stamp = 0
+        last_status = ""
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    stamp = iso_ms(obj.get("created_at"))
+                    if stamp:
+                        last_stamp = max(last_stamp, stamp)
+                    last_status = str(obj.get("status") or "")
+                    step = obj.get("step_index")
+                    if step is None:
+                        continue
+                    # The export rewrites steps as they finish; the latest
+                    # record for a step wins, so a rewritten or duplicated
+                    # older trajectory never double-counts.
+                    records[step] = obj
+        except Exception:
+            pass
+
+        ordered = [records[key] for key in sorted(records)]
+        for obj in ordered:
+            stamp = iso_ms(obj.get("created_at"))
+            if stamp:
+                self.session_start = stamp
+                break
+        self.session_end = last_stamp or int(path.stat().st_mtime * 1000)
+        self.latest_event_ms = self.session_end
+        self.live_status = last_status == "RUNNING"
+
+        turns = []
+        steps = []
+        current = None
+
+        def start_turn(stamp):
+            turn = {
+                "tokens": 0.0,
+                "input": 0.0,
+                "cache": 0.0,
+                "model_ms": 0,
+                "calls": 0,
+                "known_ms": 0,
+                "known_tokens": 0.0,
+                "pending": [],
+                "start": stamp or 0,
+                "last_ts": stamp or 0,
+                "closed": False,
+            }
+            turns.append(turn)
+            return turn
+
+        for obj in ordered:
+            stamp = iso_ms(obj.get("created_at"))
+            status = str(obj.get("status") or "")
+            typ = obj.get("type")
+            if typ == "USER_INPUT":
+                if current is not None:
+                    current["closed"] = True
+                current = start_turn(stamp)
+                steps.append({"start": stamp, "user": True, "planner": False})
+                continue
+
+            if current is None:
+                current = start_turn(stamp)
+            item = {
+                "start": stamp,
+                "user": False,
+                "planner": False,
+                "idx": obj.get("step_index"),
+                "turn": current,
+                "tokens": 0.0,
+                "input": 0.0,
+                "cache": 0.0,
+            }
+            if typ == "PLANNER_RESPONSE" and status == "DONE":
+                tokens = float(obj.get("output_tokens") or 0)
+                if tokens > 0:
+                    item["planner"] = True
+                    item["tokens"] = tokens
+                    # Antigravity's input_tokens excludes cached input.
+                    item["input"] = float(obj.get("input_tokens") or 0)
+                    item["cache"] = float(obj.get("cache_read_tokens") or 0) + float(
+                        obj.get("cache_write_tokens") or 0
+                    )
+                if not obj.get("tool_calls"):
+                    current["closed"] = True
+            steps.append(item)
+
+        # The native DB has millisecond generation timings; the transcript only
+        # has second-precision step starts. Use the exact span when it belongs
+        # to this step, else the gap to the next step (which starts after the
+        # tool), else the turn's measured speed.
+        timing = antigravity_step_timing(self.session_id)
+        for index, item in enumerate(steps):
+            if not item.get("planner"):
+                continue
+            start = item.get("start")
+            duration = 0
+            exact = timing.get(item.get("idx"))
+            if exact:
+                exact_start, exact_end, exact_ms = exact
+                matches = (
+                    not start
+                    or not exact_start
+                    or abs(exact_start - start) <= 3000
+                )
+                if matches and exact_ms > 0:
+                    duration = exact_ms
+                elif matches and exact_end > exact_start:
+                    duration = exact_end - exact_start
+            if duration <= 0 and start:
+                following = steps[index + 1] if index + 1 < len(steps) else None
+                if (
+                    following
+                    and not following.get("user")
+                    and following.get("start")
+                    and following["start"] > start
+                ):
+                    duration = following["start"] - start
+            turn = item["turn"]
+            turn["tokens"] += item["tokens"]
+            turn["input"] += item["input"]
+            turn["cache"] += item["cache"]
+            turn["calls"] += 1
+            turn["last_ts"] = max(turn["last_ts"], start or 0)
+            if duration > 0:
+                turn["model_ms"] += duration
+                turn["known_ms"] += duration
+                turn["known_tokens"] += item["tokens"]
+            else:
+                turn["pending"].append(item)
+
+        for turn in turns:
+            if not turn["pending"]:
+                continue
+            if turn["known_ms"] > 0 and turn["known_tokens"] > 0:
+                speed = turn["known_tokens"] / (turn["known_ms"] / 1000.0)
+                if speed > 0:
+                    for item in turn["pending"]:
+                        turn["model_ms"] += item["tokens"] / speed * 1000.0
+
+        summary = antigravity_summaries().get(self.session_id) or {}
+        status_text = str(summary.get("status") or "").upper()
+        summary_idle = status_text.endswith("IDLE")
+        summary_fresh = bool(
+            summary.get("updated")
+            and summary["updated"] >= self.session_end - 2000
+        )
+        if current is not None and not current["closed"] and summary_idle and summary_fresh:
+            current["closed"] = True
+        self.open_turn = bool(turns) and not turns[-1]["closed"]
+
+        self.session_title = (
+            summary.get("title")
+            or (f"{summary['agent']} 会话" if summary.get("agent") else "")
+            or "Antigravity 会话"
+        )
+
+        for index, turn in enumerate(turns):
+            if turn["tokens"] <= 0:
+                continue
+            if index == len(turns) - 1 and not turn["closed"]:
+                self.partial_tokens += turn["tokens"]
+                self.partial_input += turn["input"]
+                self.partial_cache += turn["cache"]
+                self.partial_ms += turn["model_ms"]
+                self.partial_calls += turn["calls"]
+                continue
+            if turn["model_ms"] <= 0:
+                continue
+            tps = turn["tokens"] / (turn["model_ms"] / 1000.0)
+            if not (0 < tps < 2000):
+                continue
+            self.turn_points.append((turn["last_ts"], tps))
+            self.session_tokens += turn["tokens"]
+            self.session_input += turn["input"]
+            self.session_cache += turn["cache"]
+            self.session_ms += turn["model_ms"]
+            self.session_calls += turn["calls"]
+
+        self.turn_points.sort()
+        self.history_values = [tps for _stamp, tps in self.turn_points][-24:]
+        self.session_turns = len(self.turn_points)
+        if self.session_ms > 0:
+            self.latest_tps = self.session_tokens / (self.session_ms / 1000.0)
+            self.note = (
+                f"{int(self.session_tokens)} tok / {self.session_ms / 1000:.1f}s · "
+                f"{self.session_turns} turns / {self.session_calls} calls"
+            )
+
+    def _fold_family(self, paths) -> None:
+        if len(paths) <= 1:
+            return
+        points = list(self.turn_points)
+        tokens = self.session_tokens
+        input_tokens = self.session_input
+        cache_tokens = self.session_cache
+        model_ms = self.session_ms
+        calls = self.session_calls
+        start = self.session_start
+        end = self.session_end
+        for child in paths[1:]:
+            extra = AntigravityMonitor()
+            try:
+                extra._parse(child)
+            except Exception:
+                continue
+            points += list(extra.turn_points)
+            tokens += extra.session_tokens
+            input_tokens += extra.session_input
+            cache_tokens += extra.session_cache
+            model_ms += extra.session_ms
+            calls += extra.session_calls
+            if extra.session_start:
+                start = min(start or extra.session_start, extra.session_start)
+            end = max(end, extra.session_end)
+            self.open_turn = self.open_turn or extra.open_turn
+            self.live_status = self.live_status or extra.live_status
+            self.latest_event_ms = max(self.latest_event_ms, extra.latest_event_ms)
+        self.turn_points = sorted(points)
+        self.session_tokens = tokens
+        self.session_input = input_tokens
+        self.session_cache = cache_tokens
+        self.session_ms = model_ms
+        self.session_calls = calls
+        self.session_turns = len(self.turn_points)
+        self.session_start = start
+        self.session_end = end
+        self.history_values = [tps for _stamp, tps in self.turn_points][-24:]
+        if model_ms > 0:
+            self.latest_tps = tokens / (model_ms / 1000.0)
+            self.note = (
+                f"{int(tokens)} tok / {model_ms / 1000:.1f}s · "
+                f"{self.session_turns} turns / {calls} calls"
+            )
+
+    def poll(self) -> Reading:
+        conversation_id, latest = self._latest_conversation()
+        if not conversation_id or latest is None:
+            return Reading("Antigravity", None, "每轮", note="未找到 Antigravity 会话")
+        family_ids = self._family(conversation_id)
+        paths = []
+        for cid in family_ids:
+            candidate = self._transcript(cid)
+            if candidate is not None:
+                paths.append(candidate)
+        path = paths[0] if paths else latest
+        family_mtime = self._family_mtime_ms(paths)
+        if self.cache_path != path or self.cache_mtime != family_mtime:
+            self.cache_path = path
+            self.cache_mtime = family_mtime
+            try:
+                self._parse(path)
+                self._fold_family(paths)
+            except Exception:
+                return Reading("Antigravity", None, "每轮", note="读取失败")
+
+        summary = antigravity_summaries().get(self.session_id) or {}
+        summary_idle = str(summary.get("status") or "").upper().endswith("IDLE")
+        summary_live = bool(summary) and (not summary_idle or summary.get("not_idle"))
+        generating = bool(
+            (self.open_turn or self.live_status or summary_live)
+            and family_mtime
+            and (now_ms() - family_mtime) < GENERATING_STALE_MS
+        )
+        self.generating = generating
+        if self.latest_tps is not None:
+            note = f"上一轮 · {self.note}" if generating else self.note
+            return Reading(
+                "Antigravity",
+                self.latest_tps,
+                "每轮",
+                "",
+                generating,
+                note,
+                generating,
+                sample_key=str(self.turn_points[-1][0] if self.turn_points else ""),
+                session_key=str(path),
+                history=tuple(self.history_values),
+            )
+        return Reading(
+            "Antigravity",
+            None,
+            "每轮",
+            "",
+            generating,
+            "暂无完成的轮次",
+            generating,
+            session_key=str(path),
+        )
+
+    def session_stats(self, since_ms: int) -> list[SessionStat]:
+        summaries = antigravity_summaries()
+        files = []
+        for cid, path in self._conversations():
+            try:
+                if int(path.stat().st_mtime * 1000) >= since_ms:
+                    files.append((cid, path))
+            except OSError:
+                continue
+        files.sort(key=lambda item: item[1].stat().st_mtime, reverse=True)
+        stats = []
+        for cid, path in files[:60]:
+            summary = summaries.get(cid) or {}
+            title = (
+                summary.get("title")
+                or (f"{summary['agent']} 会话" if summary.get("agent") else "")
+                or "Antigravity 会话"
+            )
+            key = (file_cache_key(path), title)
+            cached = ANTIGRAVITY_FILE_CACHE.get(key) if key[0] else None
+            if cached is not None:
+                stats.extend(cached)
+                continue
+            monitor = AntigravityMonitor()
+            try:
+                monitor._parse(path)
+            except Exception:
+                continue
+            tokens = monitor.session_tokens + monitor.partial_tokens
+            model_ms = monitor.session_ms + monitor.partial_ms
+            values = []
+            if tokens > 0 and model_ms > 0:
+                values.append(
+                    SessionStat(
+                        "Antigravity",
+                        cid,
+                        title,
+                        monitor.session_start,
+                        monitor.session_end,
+                        tokens,
+                        model_ms,
+                        monitor.session_calls + monitor.partial_calls,
+                        input_tokens=monitor.session_input + monitor.partial_input,
+                        cache_tokens=monitor.session_cache + monitor.partial_cache,
+                    )
+                )
+            if key[0]:
+                remember_file(ANTIGRAVITY_FILE_CACHE, key, values)
+            stats.extend(values)
+        parent_of = {
+            cid: info["parent"]
+            for cid, info in summaries.items()
+            if info.get("parent")
+        }
+        titles = {cid: info.get("title") or "" for cid, info in summaries.items()}
+        return fold_task_rows(stats, parent_of, titles)
+
+
 def poll_all() -> list[Reading]:
     return [
         ZCodeMonitor().poll(),
         QoderMonitor().poll(),
         WorkBuddyMonitor().poll(),
         MimoMonitor().poll(),
+        CodexMonitor().poll(),
+        AntigravityMonitor().poll(),
     ]
 
 
-def collect_session_stats(since_ms: int) -> list[SessionStat]:
-    monitors = (ZCodeMonitor(), QoderMonitor(), WorkBuddyMonitor(), MimoMonitor())
+def collect_session_stats(since_ms: int, clients=None) -> list[SessionStat]:
+    pairs = [
+        ("ZCode", ZCodeMonitor()),
+        ("Qoder", QoderMonitor()),
+        ("WorkBuddy", WorkBuddyMonitor()),
+        ("MiMo", MimoMonitor()),
+        ("Codex", CodexMonitor()),
+        ("Antigravity", AntigravityMonitor()),
+    ]
+    if clients is not None:
+        pairs = [(name, monitor) for name, monitor in pairs if name in clients]
+    if not pairs:
+        return []
 
     def run(monitor):
         try:
@@ -1725,8 +3175,8 @@ def collect_session_stats(since_ms: int) -> list[SessionStat]:
             return []
 
     stats = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for values in pool.map(run, monitors):
+    with ThreadPoolExecutor(max_workers=len(pairs)) as pool:
+        for values in pool.map(run, [monitor for _, monitor in pairs]):
             stats.extend(values)
     stats.sort(key=lambda item: item.end_ms, reverse=True)
     return stats
@@ -1737,7 +3187,7 @@ def once() -> None:
         print(json.dumps(r.__dict__, ensure_ascii=False))
 
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 BG = "#0f1117"
 BORDER = "#2a2f3a"
 TEXT = "#e6e8ee"
@@ -1750,12 +3200,44 @@ ACCENT = "#60a5fa"
 PEEK = 5
 SNAP = 14
 HIDE_DELAY = 0.6
+CLIENT_ORDER = (
+    "ZCode",
+    "Qoder",
+    "WorkBuddy",
+    "MiMo",
+    "Codex",
+    "Antigravity",
+)
 CLIENT_COLORS = {
     "ZCode": BLUE,
     "Qoder": "#c084fc",
     "WorkBuddy": YELLOW,
     "MiMo": GREEN,
+    "Codex": "#f472b6",
+    "Antigravity": "#22d3ee",
 }
+SETTINGS_FILE = HOME / ".agent-tps-hud.json"
+
+
+def load_hidden_clients(path: Path = SETTINGS_FILE) -> set:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    hidden = data.get("hidden") if isinstance(data, dict) else None
+    if not isinstance(hidden, list):
+        return set()
+    return {name for name in hidden if name in CLIENT_COLORS}
+
+
+def save_hidden_clients(hidden, path: Path = SETTINGS_FILE) -> None:
+    try:
+        path.write_text(
+            json.dumps({"hidden": sorted(hidden)}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 def request_geometry(window, width: int, height: int, x: int, y: int) -> tuple:
@@ -1891,7 +3373,9 @@ class Overlay:
         self.root.attributes("-alpha", 0.96)
         self.root.configure(bg=BORDER)
 
-        self.width, self.height = 190, 128
+        self.hidden_clients = load_hidden_clients()
+        self.visible = set(CLIENT_ORDER) - self.hidden_clients
+        self.width, self.height = 190, 20 + 27 * len(self.visible)
         self.work = self._get_work_area()
         left, top, right, _bottom = self.work
         x = max(left + 10, right - self.width - 20)
@@ -1914,6 +3398,8 @@ class Overlay:
         self.worker.start()
         self.history = {name: HistoryTrack() for name in CLIENT_COLORS}
         self.popup = None
+        self.settings_panel = None
+        self.settings_vars = {}
         self.popup_period = "today"
         self.popup_window = "today"
         self.popup_sessions = None
@@ -1979,10 +3465,20 @@ class Overlay:
         close.pack(side="right")
         close.bind("<Button-1>", lambda _e: self._close())
 
+        gear = tk.Label(
+            header,
+            text="⚙",
+            bg=BG,
+            fg="#6b7280",
+            font=("Segoe UI Symbol", 8, "bold"),
+            cursor="hand2",
+        )
+        gear.pack(side="right", padx=(0, 4))
+        gear.bind("<Button-1>", self._settings_click)
+
         self.rows = {}
-        for name in ("ZCode", "Qoder", "WorkBuddy", "MiMo"):
+        for name in CLIENT_ORDER:
             row = tk.Frame(outer, bg=BG, height=27)
-            row.pack(fill="x", padx=(3, 0), pady=0)
             row.pack_propagate(False)
 
             label = tk.Label(
@@ -2023,6 +3519,7 @@ class Overlay:
                 widget.bind("<Button-3>", self._toggle_popup)
 
             self.rows[name] = {
+                "frame": row,
                 "label": label,
                 "spark": spark,
                 "tps": tps,
@@ -2033,6 +3530,158 @@ class Overlay:
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._end_drag)
             widget.bind("<Button-3>", self._toggle_popup)
+        self._layout_rows()
+
+    def _layout_rows(self) -> None:
+        if not getattr(self, "rows", None):
+            return
+        for row in self.rows.values():
+            row["frame"].pack_forget()
+        for name in CLIENT_ORDER:
+            if name in self.visible:
+                self.rows[name]["frame"].pack(fill="x", padx=(3, 0), pady=0)
+        self.height = 20 + 27 * len(self.visible)
+        self.root.update_idletasks()
+        left, top, right, bottom = self.work
+        x = self._clamp(self.root.winfo_x(), left, max(left, right - self.width))
+        y = self._clamp(self.root.winfo_y(), top, max(top, bottom - self.height))
+        self.full_geom = (x, y)
+        if self.hidden and self.edge:
+            self._hide()
+        else:
+            self.pending_geom = request_geometry(
+                self.root, self.width, self.height, x, y
+            )
+        if self.settings_panel is not None:
+            self._position_settings()
+
+    def _settings_click(self, _event=None):
+        self._toggle_settings()
+        return "break"
+
+    def _toggle_settings(self) -> None:
+        if self.settings_panel is not None:
+            self._close_settings()
+        else:
+            self._show_settings()
+
+    def _close_settings(self) -> None:
+        if self.settings_panel is not None:
+            try:
+                self.settings_panel.destroy()
+            except Exception:
+                pass
+            self.settings_panel = None
+        self.settings_vars = {}
+
+    def _show_settings(self) -> None:
+        self._close_popup()
+        self._close_settings()
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=BORDER)
+        self.settings_panel = win
+
+        outer = tk.Frame(
+            win, bg=BG, highlightthickness=1, highlightbackground=BORDER
+        )
+        outer.pack(fill="both", expand=True)
+        head = tk.Frame(outer, bg=BG)
+        head.pack(fill="x", padx=10, pady=(7, 3))
+        tk.Label(
+            head,
+            text="显示 AGENT",
+            bg=BG,
+            fg=SUBTLE,
+            font=("Consolas", 8, "bold"),
+        ).pack(side="left")
+        close = tk.Label(
+            head,
+            text="×",
+            bg=BG,
+            fg="#6b7280",
+            font=("Consolas", 11, "bold"),
+            cursor="hand2",
+        )
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda _e: self._close_settings())
+
+        body = tk.Frame(outer, bg=BG)
+        body.pack(fill="x", padx=10, pady=(1, 3))
+        self.settings_vars = {}
+        for name in CLIENT_ORDER:
+            var = tk.BooleanVar(value=name in self.visible)
+            self.settings_vars[name] = var
+            tk.Checkbutton(
+                body,
+                text=f"{name[0]}  {name}",
+                variable=var,
+                command=self._apply_visibility,
+                bg=BG,
+                fg=CLIENT_COLORS[name],
+                activebackground=BG,
+                activeforeground=TEXT,
+                selectcolor="#1c2230",
+                font=("Microsoft YaHei UI", 9),
+                anchor="w",
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            ).pack(fill="x", pady=1)
+
+        footer = tk.Frame(outer, bg=BG)
+        footer.pack(fill="x", padx=10, pady=(3, 8))
+        for text, value in (("全选", True), ("全不选", False)):
+            tk.Button(
+                footer,
+                text=text,
+                command=lambda v=value: self._set_all_visible(v),
+                bd=0,
+                relief="flat",
+                padx=8,
+                pady=1,
+                font=("Microsoft YaHei UI", 8),
+                bg="#1c2230",
+                fg=SUBTLE,
+                activebackground="#263041",
+                activeforeground=TEXT,
+                cursor="hand2",
+                highlightthickness=0,
+            ).pack(side="left", padx=(0, 6))
+        win.bind("<Escape>", lambda _e: self._close_settings())
+        self._position_settings()
+
+    def _position_settings(self) -> None:
+        if self.settings_panel is None:
+            return
+        width, height = 210, 40 + 24 * len(CLIENT_ORDER) + 32
+        left, top, right, bottom = self.work
+        hx, hy = self.root.winfo_x(), self.root.winfo_y()
+        px = hx + self.width + 8
+        if px + width > right:
+            px = hx - width - 8
+        px = self._clamp(px, left + 4, max(left + 4, right - width - 4))
+        py = self._clamp(hy, top + 4, max(top + 4, bottom - height - 4))
+        self.settings_panel.geometry(f"{width}x{height}+{px}+{py}")
+
+    def _apply_visibility(self) -> None:
+        visible = {
+            name for name, var in self.settings_vars.items() if var.get()
+        }
+        self.visible = visible
+        self.hidden_clients = set(CLIENT_ORDER) - visible
+        save_hidden_clients(self.hidden_clients)
+        self.history_cache.clear()
+        for name in list(self.blinking):
+            if name not in visible:
+                self.blinking.pop(name, None)
+        self._layout_rows()
+
+    def _set_all_visible(self, value: bool) -> None:
+        for var in self.settings_vars.values():
+            var.set(value)
+        self._apply_visibility()
 
     def _draw_spark(
         self, canvas: tk.Canvas, values, color: str, marks=()
@@ -2096,9 +3745,14 @@ class Overlay:
             "Qoder": QoderMonitor(),
             "WorkBuddy": WorkBuddyMonitor(),
             "MiMo": MimoMonitor(),
+            "Codex": CodexMonitor(),
+            "Antigravity": AntigravityMonitor(),
         }
         while not self.stop.is_set():
+            visible = self.visible
             for name, monitor in monitors.items():
+                if name not in visible:
+                    continue
                 try:
                     reading = monitor.poll()
                 except Exception as exc:
@@ -2119,6 +3773,8 @@ class Overlay:
 
     def _apply(self, readings: list[Reading]) -> None:
         for r in readings:
+            if r.client not in self.visible:
+                continue
             row = self.rows.get(r.client)
             if not row:
                 continue
@@ -2189,12 +3845,15 @@ class Overlay:
         self.root.after(110, self._blink_tick)
 
     def _preload_history(self) -> None:
+        clients = set(self.visible)
+
         def run():
             try:
-                stats = collect_session_stats(period_cutoff("today"))
+                stats = collect_session_stats(period_cutoff("today"), clients)
             except Exception:
                 return
-            self.history_cache["today"] = (time.time(), stats)
+            if clients == set(self.visible):
+                self.history_cache["today"] = (time.time(), stats)
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -2205,6 +3864,7 @@ class Overlay:
             self._show_popup()
 
     def _show_popup(self) -> None:
+        self._close_settings()
         self._close_popup()
         self.popup_period = "today"
         self.popup_window = "today"
@@ -2495,7 +4155,9 @@ class Overlay:
         self.popup_pending = True
 
         def run():
-            stats = collect_session_stats(period_cutoff(window))
+            stats = collect_session_stats(
+                period_cutoff(window), clients=set(self.visible)
+            )
             self.popup_q.put((token, window, stats))
 
         threading.Thread(target=run, daemon=True).start()
@@ -2546,7 +4208,9 @@ class Overlay:
             window_name = {"today": "今天", "7d": "近 7 天", "30d": "近 30 天"}.get(
                 self.popup_window, ""
             )
-            self.popup_note.configure(text=f"正在读取{window_name}四家本地会话数据")
+            self.popup_note.configure(
+                text=f"正在读取{window_name}{len(self.visible)}家本地会话数据"
+            )
             self._clear_rows()
             return
 
@@ -2661,6 +4325,7 @@ class Overlay:
         if not self._moved and dx * dx + dy * dy > 9:
             self._moved = True
             self._close_popup()
+            self._close_settings()
         if not self._moved:
             return
         x = event.x_root - self._drag_x
@@ -2779,7 +4444,7 @@ class Overlay:
             self.pending_geom = confirm_geometry(
                 self.root, self.pending_geom, self.width, self.height
             )
-            if self.popup is not None:
+            if self.popup is not None or self.settings_panel is not None:
                 self.last_inside = time.time()
                 return
             px, py = self.root.winfo_pointerxy()
@@ -2805,6 +4470,7 @@ class Overlay:
 
     def _close(self) -> None:
         self.stop.set()
+        self._close_settings()
         self.root.destroy()
 
     def run(self) -> None:
