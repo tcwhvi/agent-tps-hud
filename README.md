@@ -139,12 +139,11 @@ python tps_overlay.py --once
 - Codex 的 rollout 文件可能被客户端清理，只剩 `state_*.sqlite` 里的线程记录；压缩归档 `.jsonl.zst` 需要可选安装 `zstandard`，未安装时这部分不统计；
 - Antigravity 的精确耗时来自未公开的 `conversations/<id>.db`（`gen_metadata` protobuf），格式变化时退回步骤时间戳或下一步开始时间；子会话通过 `conversation_summaries.parent_conversation_id` 合并；
 - Codex fork 复制到新 rollout 的历史在弹窗统计里按 `response_id` 去重；悬浮窗曲线取最新 rollout 的线程族，若该文件本身复制了父历史，曲线仍可能看到复制的轮次；
-- 主会话如果只在编排子代理、自己一轮都还没收尾，就把它名下的子代理当一个任务合并计算（Σ 子代理输出 token / Σ 子代理模型耗时），避免出现空读数；主会话一旦收了自己的轮，就只算它自己的，不再混入子代理；
 - 非官方项目，与各厂商无隶属关系。
 
 ## 开发
 
-新增客户端：实现一个 monitor，返回 `Reading`（`tps`、`history`、`generating`、`note` 等字段），在 `poll_all` / `Overlay._worker` / `collect_session_stats` 里注册，并给 `CLIENT_COLORS` 加一个颜色。所有 SQLite 读取都使用只读 URI 模式；遇到写入锁会回退到临时快照（Antigravity 的 step metadata 只读不到就用 transcript 时间戳，不复制大库）。
+新增客户端：实现一个 monitor，返回 `Reading`（`tps`、`history`、`generating`、`note` 等字段），在 `poll_all` / `Overlay._worker` / `collect_session_stats` 里注册，在 `CLIENT_ORDER` 里加入显示顺序，并给 `CLIENT_COLORS` 加一个颜色（`⚙` 显示开关会自动包含它）。所有 SQLite 读取都使用只读 URI 模式；遇到写入锁会回退到临时快照（Antigravity 的 `gen_metadata` 只读不到时退回 transcript 时间戳，不复制大库）。
 
 测试：`python -m unittest discover -s tests -v`。
 

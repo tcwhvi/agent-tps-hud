@@ -126,7 +126,6 @@ Short left-click or right-click the HUD to inspect historical sessions:
 - Codex may clear its rollout files and leave only thread rows in `state_*.sqlite`; compressed `.jsonl.zst` archives are only counted when the optional `zstandard` package is installed.
 - Antigravity's exact durations rely on an undocumented protobuf layout in `conversations/<id>.db` (`gen_metadata`); if it changes, the monitor falls back to step or next-step timestamps. Agent conversations are folded via `conversation_summaries.parent_conversation_id`.
 - History copied into a Codex fork is deduplicated by `response_id` in the stats popup; the HUD follows the newest rollout's thread family, so a fork file that itself contains copied history can still show those copied turns in its sparkline.
-- A main session that only orchestrates subagents and has not closed a turn of its own is measured by merging its subagents as one task (summed subagent output tokens / summed subagent model time) instead of showing a blank. Once the main session closes a turn of its own, only its own turns count and subagents are excluded again.
 - Not affiliated with ZCode, Qoder, WorkBuddy, MiMo, Codex, Antigravity or their vendors.
 
 ## License
