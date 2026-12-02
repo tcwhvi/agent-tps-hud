@@ -238,6 +238,7 @@ class Reading:
     sample_key: str = ""
     session_key: str = ""
     history: tuple[float, ...] = ()
+    live: bool = False
 
 
 @dataclass
@@ -1858,7 +1859,7 @@ def codex_state_meta() -> dict:
 class CodexMonitor:
     def __init__(self) -> None:
         self.cache_path: Optional[Path] = None
-        self.cache_mtime: Optional[int] = None
+        self.cache_stamp: Optional[tuple] = None
         self.turn_points = []
         self.history_values = []
         self.latest_tps: Optional[float] = None
@@ -1881,6 +1882,7 @@ class CodexMonitor:
         self.partial_cache = 0.0
         self.partial_ms = 0
         self.partial_calls = 0
+        self.partial_tps: Optional[float] = None
         self.requests = []
         self.turn_meta = {}
         self.forked_from = ""
@@ -1933,7 +1935,7 @@ class CodexMonitor:
         if not files:
             return None
         files = CodexMonitor._prefer_plain(files)
-        return max(files, key=lambda p: p.stat().st_mtime)
+        return max(files, key=lambda p: (p.stat().st_mtime, p.stat().st_size))
 
     @staticmethod
     def _task_files(path: Path) -> list:
@@ -1995,6 +1997,16 @@ class CodexMonitor:
         return max(times) if times else 0
 
     @staticmethod
+    def _family_size(paths) -> int:
+        total = 0
+        for path in paths:
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    @staticmethod
     def _usage(value) -> tuple:
         usage = value if isinstance(value, dict) else {}
         output = float(usage.get("output_tokens") or 0)
@@ -2025,6 +2037,7 @@ class CodexMonitor:
         self.partial_cache = 0.0
         self.partial_ms = 0
         self.partial_calls = 0
+        self.partial_tps = None
         self.requests = []
         self.turn_meta = {}
         self.forked_from = ""
@@ -2199,6 +2212,7 @@ class CodexMonitor:
         self.partial_cache = 0.0
         self.partial_ms = 0
         self.partial_calls = 0
+        self.partial_tps = None
 
         seen = set()
         turns = {}
@@ -2250,6 +2264,10 @@ class CodexMonitor:
         self.turn_points = sorted(points)
         self.history_values = [tps for _stamp, tps in self.turn_points][-24:]
         self.session_turns = len(self.turn_points)
+        if self.partial_ms > 0 and self.partial_tokens > 0:
+            partial_tps = self.partial_tokens / (self.partial_ms / 1000.0)
+            if 0 < partial_tps < 2000:
+                self.partial_tps = partial_tps
         if self.session_ms > 0:
             self.latest_tps = self.session_tokens / (self.session_ms / 1000.0)
             self.note = (
@@ -2311,21 +2329,40 @@ class CodexMonitor:
         paths = self._task_files(latest)
         path = paths[0] if paths else latest
         family_mtime = self._family_mtime_ms(paths)
-        if self.cache_path != path or self.cache_mtime != family_mtime:
+        family_size = self._family_size(paths)
+        stamp = (family_mtime, family_size)
+        if self.cache_path != path or self.cache_stamp != stamp:
             self.cache_path = path
-            self.cache_mtime = family_mtime
+            self.cache_stamp = stamp
             try:
                 self._parse(path)
                 self._fold_family(paths)
             except Exception:
                 return Reading("Codex", None, "每轮", note="读取失败")
 
+        # NTFS can keep the directory mtime stale while a process appends to
+        # the rollout, so freshness comes from the newest event timestamp in
+        # the parsed family; mtime is only a fallback for files without one.
+        last_activity = self.latest_event_ms or family_mtime
         generating = bool(
-            self.open_turn
-            and family_mtime
-            and (now_ms() - family_mtime) < GENERATING_STALE_MS
+            self.open_turn and last_activity and is_fresh(last_activity, now_ms())
         )
         self.generating = generating
+        if generating and self.partial_tps is not None:
+            return Reading(
+                "Codex",
+                self.partial_tps,
+                "每轮",
+                "",
+                generating,
+                f"进行中 · {int(self.partial_tokens)} tok / "
+                f"{self.partial_ms / 1000:.1f}s · {self.partial_calls} calls",
+                generating,
+                sample_key=str(self.turn_points[-1][0] if self.turn_points else ""),
+                session_key=str(path),
+                history=tuple(self.history_values),
+                live=True,
+            )
         if self.latest_tps is not None:
             note = f"上一轮 · {self.note}" if generating else self.note
             return Reading(
@@ -2339,6 +2376,17 @@ class CodexMonitor:
                 sample_key=str(self.turn_points[-1][0] if self.turn_points else ""),
                 session_key=str(path),
                 history=tuple(self.history_values),
+            )
+        if generating:
+            return Reading(
+                "Codex",
+                None,
+                "每轮",
+                "",
+                generating,
+                "进行中 · 等待首个模型响应",
+                generating,
+                session_key=str(path),
             )
         return Reading(
             "Codex",
@@ -3187,7 +3235,7 @@ def once() -> None:
         print(json.dumps(r.__dict__, ensure_ascii=False))
 
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 BG = "#0f1117"
 BORDER = "#2a2f3a"
 TEXT = "#e6e8ee"
@@ -3789,7 +3837,13 @@ class Overlay:
                 marks = tuple(
                     index for index, point in enumerate(points) if point[1]
                 )
-            display_tps = values[-1] if values else r.tps
+            if r.live and r.generating and r.tps is not None:
+                # Codex exposes per-request live throughput while the turn is
+                # still open; otherwise the sparkline's last completed point
+                # would keep covering it up.
+                display_tps = r.tps
+            else:
+                display_tps = values[-1] if values else r.tps
 
             if display_tps is None:
                 # No number yet (e.g. a first turn still in flight). The rule

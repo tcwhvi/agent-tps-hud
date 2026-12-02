@@ -36,7 +36,7 @@ TPS = sum(output + thinking tokens) / sum(model request duration)
 - Local tool execution time is excluded.
 - All model requests inside a turn are included (not just the last one).
 - A new user prompt immediately closes the previous turn and adds it to the sparkline; while the new turn is generating, the HUD keeps showing the interrupted turn's TPS instead of staying on “generating”.
-- Big number = latest completed turn.
+- Big number = latest completed turn; while a Codex turn is still open, the HUD shows that turn's live TPS (accumulated over completed model requests, excluding tool time).
 - Sparkline = last 24 turns, kept across sessions, with a thin vertical divider where a new session starts.
 
 ## Supported agents

@@ -2,6 +2,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -459,17 +460,26 @@ class CodexMonitorTests(unittest.TestCase):
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
-    def _rollout(self, folder, name, records, turn="t1", tokens=100, cached=200):
+    def _rollout(
+        self,
+        folder,
+        name,
+        records,
+        turn="t1",
+        tokens=100,
+        cached=200,
+        start=1_800_000_000,
+    ):
         path = Path(folder) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = [
             {
-                "timestamp": self._stamp(1_800_000_000),
+                "timestamp": self._stamp(start),
                 "type": "session_meta",
                 "payload": {"id": path.stem},
             },
             {
-                "timestamp": self._stamp(1_800_000_000),
+                "timestamp": self._stamp(start),
                 "type": "event_msg",
                 "payload": {
                     "type": "task_started",
@@ -538,9 +548,9 @@ class CodexMonitorTests(unittest.TestCase):
             self.assertEqual(monitor.session_ms, 5000)
             self.assertEqual(monitor.history_values, [40.0])
 
-    def test_codex_open_turn_blinks_only_while_fresh(self):
+    def test_codex_open_turn_shows_live_tps_even_when_mtime_is_stale(self):
         with tempfile.TemporaryDirectory() as folder:
-            base = 1_800_000_000
+            base = time.time() - 3
             path = self._rollout(
                 folder,
                 "sessions/rollout-b.jsonl",
@@ -554,6 +564,7 @@ class CodexMonitorTests(unittest.TestCase):
                         },
                     }
                 ],
+                start=base,
             )
             old_roots = m.CODEX_ROOTS
             m.CODEX_ROOTS = [Path(folder) / "sessions"]
@@ -561,15 +572,49 @@ class CodexMonitorTests(unittest.TestCase):
             m.CODEX_FILE_CACHE.clear()
             try:
                 reading = m.CodexMonitor().poll()
-                self.assertIsNone(reading.tps)
                 self.assertTrue(reading.generating)
+                self.assertTrue(reading.live)
+                self.assertAlmostEqual(reading.tps, 50.0, places=1)
+                self.assertIn("进行中", reading.note)
 
                 import os
 
                 past = path.stat().st_mtime - 400
                 os.utime(path, (past, past))
                 reading = m.CodexMonitor().poll()
+                self.assertTrue(reading.generating)
+                self.assertAlmostEqual(reading.tps, 50.0, places=1)
+            finally:
+                m.CODEX_ROOTS = old_roots
+                m.CODEX_STATE_CACHE.clear()
+                m.CODEX_FILE_CACHE.clear()
+
+    def test_codex_open_turn_stops_blinking_when_events_are_stale(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = time.time() - 400
+            self._rollout(
+                folder,
+                "sessions/rollout-c.jsonl",
+                [
+                    {
+                        "timestamp": self._stamp(base + 2),
+                        "type": "token_usage_record",
+                        "payload": {
+                            "turn_id": "t1",
+                            "usage": {"output_tokens": 100},
+                        },
+                    }
+                ],
+                start=base,
+            )
+            old_roots = m.CODEX_ROOTS
+            m.CODEX_ROOTS = [Path(folder) / "sessions"]
+            m.CODEX_STATE_CACHE.clear()
+            m.CODEX_FILE_CACHE.clear()
+            try:
+                reading = m.CodexMonitor().poll()
                 self.assertFalse(reading.generating)
+                self.assertIsNone(reading.tps)
             finally:
                 m.CODEX_ROOTS = old_roots
                 m.CODEX_STATE_CACHE.clear()

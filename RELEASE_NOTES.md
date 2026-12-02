@@ -5,6 +5,18 @@ Windows 10/11。下载 `agent-tps-hud.exe` 双击运行，不需要安装 Python
 
 Win10/11 only. Download `agent-tps-hud.exe` and double-click — no Python needed. The binary is unsigned (individual projects can't get a code-signing certificate), so SmartScreen warns once. The source is in this repo.
 
+## v0.6.1 修复：Codex 工作时实时显示 TPS 并保持闪烁
+
+之前 Codex 一轮没结束时，悬浮窗只统计已完成的轮次，所以长任务会一直显示“暂无完成的轮次”；同时“是否还在生成”看的是 rollout 文件 mtime，而 Windows 上 Codex 持续追加时 mtime 可能滞后，导致行不闪、也不刷新。
+
+现在：
+
+- 生成中按当前轮已完成的模型请求累计实时 TPS（`partial tokens / partial model time`），已完成的轮次仍按原口径进入曲线和统计；
+- 活动判断改用 rollout 里最新事件的时间戳，mtime 只做兜底；
+- 文件缓存同时看 mtime 和大小，Codex 追加内容但 mtime 不变时也会重新解析。
+
+回归用例：mtime 回拨 400 秒、事件时间仍新鲜时，断言 `generating=True`、实时 TPS 50；事件时间也过期后断言停止闪烁。全量 40 个测试通过。
+
 ## v0.6.0 新增：Codex / Antigravity 的 TPS 与统计
 
 悬浮窗从 4 行变成 6 行（190 × 182），新增：
