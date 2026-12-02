@@ -33,6 +33,7 @@ TPS = sum(output + thinking tokens) / sum(model request duration)
 ```
 
 - Model request duration includes TTFT.
+- Codex session logs have no first-token timestamp, so their TPS includes TTFT. CC Switch's proxy stats use latency minus first-token time, which is higher for the same requests (~29 vs ~47 here); this is a metric difference, not missing subagents.
 - Local tool execution time is excluded.
 - All model requests inside a turn are included (not just the last one).
 - A new user prompt immediately closes the previous turn and adds it to the sparkline; while the new turn is generating, the HUD keeps showing the interrupted turn's TPS instead of staying on “generating”.
